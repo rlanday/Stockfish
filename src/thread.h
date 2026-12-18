@@ -19,6 +19,7 @@
 #ifndef THREAD_H_INCLUDED
 #define THREAD_H_INCLUDED
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <functional>
@@ -155,6 +156,29 @@ class ThreadPool {
     void ensure_network_replicated();
 
     std::atomic_bool stop, increaseDepth;
+
+    // EXP-4 v3: Lock-free cache-line-isolated owner-tagged Soft Virtual Loss table for Lazy SMP.
+    // 512 cache-line-padded slots (32 KiB, L1d-sized, zero false sharing), touched only at depth >= 11.
+    // Packing: [31:14] = 18-bit upper key tag | [13:8] = 6-bit owner threadIdx | [7:0] = claimed depth.
+    static constexpr usize VLOSS_SIZE = 512;
+    static constexpr usize VLOSS_MASK = VLOSS_SIZE - 1;
+    struct alignas(64) VlossSlot {
+        RelaxedAtomic<u32> val{0};
+    };
+    std::array<VlossSlot, VLOSS_SIZE> vlossTable{};
+
+    u32 vloss_depth_other(Key k, u32 myTid) const noexcept {
+        const u32 entry = vlossTable[usize(k) & VLOSS_MASK].val;
+        const u32 tag   = u32((k >> 32) & 0x3FFFFu);
+        return (entry && (entry >> 14) == tag && ((entry >> 8) & 0x3Fu) != myTid)
+                 ? (entry & 0xFFu)
+                 : 0u;
+    }
+
+    void vloss_clear() noexcept {
+        for (auto& s : vlossTable)
+            s.val = 0u;
+    }
 
     auto cbegin() const noexcept { return threads.cbegin(); }
     auto begin() noexcept { return threads.begin(); }

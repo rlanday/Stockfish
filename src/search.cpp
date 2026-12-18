@@ -929,6 +929,31 @@ Value Search::Worker::search(
     const Key posKey               = pos.key();
     auto [ttHit, ttData, ttWriter] = tt.probe(posKey);
 
+    // EXP-4 v3: Lock-free owner-tagged active-depth claim for multi-core Lazy SMP Soft Virtual Loss
+    struct VlossGuard {
+        RelaxedAtomic<u32>* slot = nullptr;
+        u32                 val  = 0;
+        ~VlossGuard() {
+            if (slot && u32(*slot) == val)
+                *slot = 0u;
+        }
+    } vlossGuard;
+    if (threads.size() > 1 && depth >= 11 && !excludedMove)
+    {
+        auto&     slot  = threads.vlossTable[usize(posKey) & ThreadPool::VLOSS_MASK].val;
+        const u32 tag   = u32((posKey >> 32) & 0x3FFFFu);
+        const u32 cur   = slot;
+        const u32 d8    = u32(std::min(int(depth), 255));
+        if ((cur >> 14) != tag || (cur & 0xFFu) < d8)
+        {
+            const u32 myTid = u32(threadIdx & 0x3Fu);
+            const u32 entry = (tag << 14) | (myTid << 8) | d8;
+            slot            = entry;
+            vlossGuard.slot = &slot;
+            vlossGuard.val  = entry;
+        }
+    }
+
     assert(ttHit || (ttData.move == Move::none() && ttData.value == VALUE_NONE));
 
     ss->ttHit            = ttHit;
@@ -1473,6 +1498,32 @@ moves_loop:  // When in check, search starts here
             // When seeking a mate, reduce non-checking moves more and checking moves less
             if (seekMate && r > 0)
                 r += (givesCheck ? -r : r) / 4;
+        }
+
+        // EXP-4 v3: True cross-thread child-move Soft Virtual Loss (owner != threadIdx, depth-gated probe).
+        // pos.key() here is the CHILD position (after do_move). Only probe vlossTable on high-depth
+        // candidate moves (estD >= 9 or NonPV moveCount==1 newDepth >= 10) to avoid cache misses on
+        // heavily reduced late moves; main thread stays 100% canonical.
+        if (threads.size() > 1 && !is_mainthread() && depth >= 11)
+        {
+            if (moveCount > 1)
+            {
+                const Depth estD = newDepth - std::max(0, r / 1024);
+                if (estD >= 9)
+                {
+                    const u32 activeDepth =
+                      threads.vloss_depth_other(pos.key(), u32(threadIdx & 0x3Fu));
+                    if (activeDepth >= u32(estD))
+                        r += 1024;
+                }
+            }
+            else if (!rootNode && !PvNode && newDepth >= 10)
+            {
+                const u32 activeDepth =
+                  threads.vloss_depth_other(pos.key(), u32(threadIdx & 0x3Fu));
+                if (activeDepth >= u32(newDepth))
+                    newDepth--;
+            }
         }
 
         // Apply the computed LMR

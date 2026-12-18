@@ -292,6 +292,8 @@ void ThreadPool::start_thinking(const OptionsMap&  options,
     main_manager()->ponder                 = limits.ponderMode;
 
     increaseDepth = true;
+    if (threads.size() > 1)
+        vloss_clear();
 
     Search::RootMoves rootMoves;
 
